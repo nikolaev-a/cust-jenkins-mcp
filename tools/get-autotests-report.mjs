@@ -1,6 +1,6 @@
 // Tool: jenkins_get_autotests_report
 // Перенос Java-отчёта JenkinsErrorAggregator: по последнему билду каждой джобы стенда
-// собирает статистику и группирует упавшие тесты по первой найденной в логе ошибке.
+// собирает статистику и группирует упавшие тесты по причине падения из лога (стек-трейс шага Cucumber).
 
 import { cpus } from 'node:os';
 import { jenkinsGet, jenkinsGetText, jenkinsUrl, folderToPath } from '../jenkins-client.mjs';
@@ -37,6 +37,9 @@ const EXCLUSION_PATTERNS = [
   '[ОШИБКА]: заголовок содержит не корректное значение',
   '[ОШИБКА]: SHA1 Hash не найден в ответе',
   'Cannot contact',
+  // шум, присутствующий в логах практически любого билда, причиной падения не является:
+  'BiDiException', // Selenide не смог собрать логи браузера через BiDi
+  'getUserId()', // NPE pipeline'а при отправке письма (stage Send Email)
 ];
 
 // ConfigurableErrorProcessor (порядок важен: берётся первое совпадение)
@@ -48,6 +51,49 @@ const ERROR_MESSAGES = [
     'Не удалось загрузить файл, архив или файл отсутствует в архиве',
   ],
 ];
+
+// Упавший шаг Cucumber печатает в консоль стек-трейс исключения (между шагами сценария):
+//       java.lang.AssertionError: [ОШИБКА]: сообщение
+//	at ru.PageObjects.Customer.SomePage.method(SomePage.java:560)
+//	at ✽.'Заказчик' переходит по ссылке "..." для лота "1"(file:src/test/resources/features/X.feature:640)
+// Именно он говорит, что реально упало, поэтому ищем его раньше любых «подозрительных» строк лога.
+const STEP_FRAME = /^\s*at ✽\.(.*)\(file:([^)]*)\)\s*$/;
+const STACK_FRAME = /^\s*at\s/;
+const PROJECT_FRAME = /^\s*at (ru\.\S+)/;
+const EXCEPTION_HEADER = /^\s*[\w.$]+(?:Exception|Error)\b/;
+
+/**
+ * Причина падения из стек-трейса упавшего шага: { message, step, location } или null,
+ * если трейса в логе нет (агент не запустился, билд прерван и т.п.).
+ */
+export function extractFailure(logs) {
+  const lines = logs.split('\n');
+  const stepIdx = lines.findIndex((l) => STEP_FRAME.test(l));
+  if (stepIdx === -1) return null;
+
+  // поднимаемся по кадрам стека до первого из них
+  let firstFrame = stepIdx;
+  while (firstFrame > 0 && STACK_FRAME.test(lines[firstFrame - 1])) firstFrame--;
+
+  // заголовок исключения; сообщение может занимать несколько строк (AssertJ и др.)
+  let headerIdx = firstFrame - 1;
+  for (let i = firstFrame - 1; i >= Math.max(0, firstFrame - 10); i--) {
+    if (EXCEPTION_HEADER.test(lines[i])) {
+      headerIdx = i;
+      break;
+    }
+  }
+  if (headerIdx < 0) return null;
+  const message = lines.slice(headerIdx, firstFrame).map((l) => l.trim()).filter(Boolean).join(' ').slice(0, 300);
+
+  const [, step, file] = lines[stepIdx].match(STEP_FRAME);
+  const projectFrame = lines.slice(firstFrame, stepIdx).find((l) => PROJECT_FRAME.test(l));
+  return {
+    message,
+    step: `${step.trim()} (${file.split('/').pop()})`,
+    location: projectFrame?.trim().replace(/^at /, '') ?? null,
+  };
+}
 
 /** Первая строка лога, содержащая паттерн ошибки и не содержащая исключений; иначе null. */
 export function extractFirstError(logs) {
@@ -78,11 +124,15 @@ async function processJob({ name, displayName }, folderPath) {
     const status = lastBuild.result ?? 'UNKNOWN';
 
     let error = null;
+    let failure = null; // шаг и место падения, если в логе есть стек-трейс
+    let heuristic = false; // true: причина подобрана по строке лога, а не по стек-трейсу
     if (status !== 'SUCCESS') {
       const logs = await jenkinsGetText(`${jobPath}/${buildNumber}/consoleText`);
-      error = processError(extractFirstError(logs));
+      failure = extractFailure(logs);
+      heuristic = failure === null;
+      error = processError(failure ? failure.message : extractFirstError(logs));
     }
-    return { name, displayName, status, buildNumber, error };
+    return { name, displayName, status, buildNumber, error, failure, heuristic };
   } catch (e) {
     return { name, displayName, status: 'ERROR', buildNumber: 0, error: null, problem: e.message };
   }
@@ -106,6 +156,20 @@ const pct = (part, total) => Math.floor((part * 100) / total); // целочис
 const pad = (n) => String(n).padStart(2, '0');
 const formatDate = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`;
 
+const HEURISTIC_NOTE =
+  '⚠ Стек-трейс теста в логе не найден: текст ошибки подобран по эвристике (первая подходящая строка лога) ' +
+  'и может не быть причиной падения. Для точного вывода нужен сам лог билда.';
+
+// Шаг сценария и место в коде, на которых упал тест (из стек-трейса)
+function failureLines(jobs) {
+  const withFailure = jobs.filter((j) => j.failure);
+  if (jobs.length === 1) {
+    const f = jobs[0].failure;
+    return f ? [`Шаг: ${f.step}`, ...(f.location ? [`Место: ${f.location}`] : [])] : [];
+  }
+  return withFailure.map((j) => `Шаг (${j.title}): ${j.failure.step}`);
+}
+
 // printResults(): та же структура и тексты, что в консольном выводе Java
 function renderReport({ stand, results, folderPath }) {
   const total = results.length;
@@ -118,6 +182,8 @@ function renderReport({ stand, results, folderPath }) {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push({
       title: `${r.displayName}#${r.buildNumber}`,
+      failure: r.failure,
+      heuristic: r.heuristic,
       url: jenkinsUrl(`${folderPath}/job/${encodeURIComponent(r.name)}/${r.buildNumber}/`),
     });
   };
@@ -160,7 +226,9 @@ function renderReport({ stand, results, folderPath }) {
     } else {
       lines.push(jobs[0].title, jobs[0].url);
     }
-    lines.push('❌', `Ошибка: ${error}`, `Количество тестов: ${jobs.length}`, '');
+    lines.push('❌', `Ошибка: ${error}`, ...failureLines(jobs));
+    if (jobs.some((j) => j.heuristic)) lines.push(HEURISTIC_NOTE);
+    lines.push(`Количество тестов: ${jobs.length}`, '');
   }
 
   // Джобы, которые не удалось обработать, не должны маскироваться под «обычные» статусы
@@ -179,8 +247,11 @@ export default {
   name: 'jenkins_get_autotests_report',
   description:
     'Формирует отчёт по результатам прогона автотестов 223 на выбранном стенде Jenkins: ' +
-    'статистика (всего/успешных/упавших/других статусов) и группировка упавших тестов по первой ошибке из лога ' +
-    'последнего билда каждой джобы, в формате шаблона «Разбор и анализ автотестов». ' +
+    'статистика (всего/успешных/упавших/других статусов) и группировка упавших тестов по причине падения ' +
+    'из лога последнего билда каждой джобы, в формате шаблона «Разбор и анализ автотестов». ' +
+    'Причина — исключение из стек-трейса упавшего шага Cucumber, плюс «Шаг» сценария и «Место» в коде. ' +
+    'Если стек-трейса в логе нет, причина подбирается по строке лога и помечается ⚠ как неточная. ' +
+    'Выводы о причинах падения делай только по тексту отчёта (Ошибка/Шаг/Место), не по догадкам об окружении. ' +
     'Вызывай, когда нужен разбор прогона автотестов целиком. Для простого списка упавших джоб используй jenkins_get_failed_jobs.',
   inputSchema: {
     type: 'object',

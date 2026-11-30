@@ -1,0 +1,29 @@
+[INFO] Running ru.StepDefinitions.RunTest
+Docker: true, Kubernetes: true
+[main] WARN com.codeborne.selenide.impl.BiDiUti - Failed to use BiDi to collect browser logs: org.openqa.selenium.bidi.BiDiException: Unable to create a BiDi connection
+Build info: version: '4.52.0', revision: '5b37fd4 5b37fd4d98c08d6a43a0790417f91b8f6f32fb5c'
+Driver info: BiDi Connection
+[ИНФОРМАЦИЯ]: Драйвер успешно создан
+[ОШИБКА]: окно браузера не было максимизировано
+[ИНФОРМАЦИЯ]: попытка максимизировать окно браузера № : [ 1 ].
+[ИНФОРМАЦИЯ]: количество найденных ссылок по локатору: [//*[@id='NotificationGrid']//table//td[2]//a[contains(., '343295/1')]] - [0].
+[main] WARN com.codeborne.selenide.impl.BiDiUti - Failed to establish BiDi connection: org.openqa.selenium.bidi.BiDiException: Unable to create a BiDi connection
+    And 'Заказчик' переходит по ссылке "Подпишите договор" для лота "1"                                  # CustomerMyPurchasesStepDefinitions.customerGoesToLinkForLotWithNumber(String,String)
+    And 'Заказчик' заполняет поле 'Номер закупки' и нажимает на кнопку 'Поиск'                            # CustomerMyPurchasesStepDefinitions.customerFindsPurchaseOnMyPurchasesPage()
+    And 'Заказчик' переходит по ссылке "Направьте договор" для лота "1"                                  # CustomerMyPurchasesStepDefinitions.customerGoesToLinkForLotWithNumber(String,String)
+      java.lang.AssertionError: [ОШИБКА]: не найдено ни одной ссылки (треугольника). Actual: 0
+	at org.junit.Assert.fail(Assert.java:89)
+	at org.junit.Assert.failEquals(Assert.java:187)
+	at org.junit.Assert.assertNotEquals(Assert.java:201)
+	at ru.PageObjects.Customer.CustomerMyPurchasesPage.clickOnLotStatusTriangleByNumber(CustomerMyPurchasesPage.java:560)
+	at ru.StepDefinitions.Customer.CustomerMyPurchasesStepDefinitions.customerGoesToLinkForLotWithNumber(CustomerMyPurchasesStepDefinitions.java:46)
+	at ✽.'Заказчик' переходит по ссылке "Направьте договор" для лота "1"(file:src/test/resources/features/PositionalComparison.feature:640)
+
+Failed scenarios:
+src/test/resources/features/PositionalComparison.feature:11 # Полный электронный конкурс
+
+[ERROR] Failures: 
+[ERROR]   [ОШИБКА]: не найдено ни одной ссылки (треугольника). Actual: 0
+[Pipeline] echo
+Ошибка - java.lang.NullPointerException: Cannot invoke method getUserId() on null object
+Finished: FAILURE

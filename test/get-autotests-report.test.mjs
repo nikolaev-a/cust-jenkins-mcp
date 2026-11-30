@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import tool, { extractFirstError, processError } from '../tools/get-autotests-report.mjs';
+import { readFileSync } from 'node:fs';
+import tool, { extractFirstError, extractFailure, processError } from '../tools/get-autotests-report.mjs';
 
 process.env.MCP_JENKINS_URL = 'http://jenkins.test';
 process.env.MCP_JENKINS_USER = 'u';
@@ -56,11 +57,11 @@ test('отчёт: статистика, группировка, заголово
   assert.match(text, /Всего групп ошибок: 3/);
   assert.match(text, /Разбор и анализ автотестов на Stable \[\d\d\.\d\d\.\d{4}\] \nиз 6 тестов \n5 упало \n1 прошло успешно /);
   // группа из 2: имена без ссылок + ссылка на последний
-  assert.match(text, /Test b#20\nTest c#30\nhttp:\/\/jenkins\.test\/job\/223\/job\/223-3%20Stable%20Tests\/job\/c\/30\/\n❌\nОшибка: java\.lang\.RuntimeException: boom\nКоличество тестов: 2\n/);
+  assert.match(text, /Test b#20\nTest c#30\nhttp:\/\/jenkins\.test\/job\/223\/job\/223-3%20Stable%20Tests\/job\/c\/30\/\n❌\nОшибка: java\.lang\.RuntimeException: boom\n⚠ [^\n]+\nКоличество тестов: 2\n/);
   // одиночная группа: имя + ссылка
-  assert.match(text, /Test d#40\nhttp:\/\/jenkins\.test\/[^\n]+\/job\/d\/40\/\n❌\nОшибка: Сбой работы контейнера \(Could not connect\.\.\.\)\nКоличество тестов: 1/);
+  assert.match(text, /Test d#40\nhttp:\/\/jenkins\.test\/[^\n]+\/job\/d\/40\/\n❌\nОшибка: Сбой работы контейнера \(Could not connect\.\.\.\)\n⚠ [^\n]+\nКоличество тестов: 1/);
   // ABORTED без ошибки в логе и ERROR-джоба -> «Ошибка не найдена»
-  assert.match(text, /Ошибка: Ошибка не найдена\nКоличество тестов: 2/);
+  assert.match(text, /Ошибка: Ошибка не найдена\n⚠ [^\n]+\nКоличество тестов: 2/);
   // неполные данные обозначены явно
   assert.match(text, /ВНИМАНИЕ: данные неполные, не удалось обработать джоб: 1/);
   assert.match(text, /Test f \(f\): Jenkins вернул 404/);
@@ -83,4 +84,53 @@ test('все успешные: нет логов и групп, консоль �
   assert.match(text, /Успешных: 1 \(100%\)/);
   assert.match(text, /Всего групп ошибок: 0/);
   assert.ok(!seen.some((u) => u.includes('consoleText')));
+});
+
+// ---- реальный сценарий: упавший билд, где первая «подозрительная» строка лога — шум BiDi ----
+const REAL_LOG = readFileSync(new URL('./fixtures/positional-comparison-944.log', import.meta.url), 'utf8');
+
+test('extractFailure: причина, шаг и место из стек-трейса Cucumber', () => {
+  const f = extractFailure(REAL_LOG);
+  assert.equal(f.message, 'java.lang.AssertionError: [ОШИБКА]: не найдено ни одной ссылки (треугольника). Actual: 0');
+  assert.equal(f.step, `'Заказчик' переходит по ссылке "Направьте договор" для лота "1" (PositionalComparison.feature:640)`);
+  assert.match(f.location, /^ru\.PageObjects\.Customer\.CustomerMyPurchasesPage\.clickOnLotStatusTriangleByNumber\(CustomerMyPurchasesPage\.java:560\)$/);
+  assert.equal(extractFailure('просто лог без трейса\nERROR что-то'), null);
+});
+
+test('extractFailure: многострочное сообщение исключения', () => {
+  const log = ['org.opentest4j.AssertionFailedError: ', 'Expecting value to be:', '  "A"', 'but was:', '  "B"',
+    '\tat ru.Pages.X.check(X.java:1)', "\tat ✽.'Шаг' делает что-то(file:src/f.feature:5)"].join('\n');
+  assert.equal(extractFailure(log).message, 'org.opentest4j.AssertionFailedError: Expecting value to be: "A" but was: "B"');
+});
+
+test('эвристика не принимает шум BiDi и ошибку pipeline за причину падения', () => {
+  assert.equal(extractFirstError('[main] WARN x.BiDiUti - Failed: org.openqa.selenium.bidi.BiDiException: Unable'), null);
+  assert.equal(extractFirstError('Ошибка - java.lang.NullPointerException: Cannot invoke method getUserId() on null object'), null);
+});
+
+test('отчёт по реальному логу: причина — AssertionError на шаге, а не BiDi', async () => {
+  mockJenkins({
+    [`${FOLDER}/api/json`]: { json: { jobs: [{ name: 'p', displayName: 'Попозиционное сравнение' }] } },
+    [`${FOLDER}/job/p/lastBuild/api/json`]: { json: { number: 944, result: 'FAILURE' } },
+    [`${FOLDER}/job/p/944/consoleText`]: { text: REAL_LOG },
+  });
+  const text = await tool.handler({ stand: 'Stable' });
+  assert.match(text, /Ошибка: java\.lang\.AssertionError: \[ОШИБКА\]: не найдено ни одной ссылки/);
+  assert.match(text, /Шаг: 'Заказчик' переходит по ссылке "Направьте договор" для лота "1" \(PositionalComparison\.feature:640\)/);
+  assert.match(text, /Место: ru\.PageObjects\.Customer\.CustomerMyPurchasesPage\.clickOnLotStatusTriangleByNumber/);
+  assert.ok(!text.includes('BiDi'));
+  assert.ok(!text.includes('⚠')); // причина взята из стек-трейса, предупреждения о неточности нет
+});
+
+test('группа из нескольких тестов: шаги перечислены по каждому тесту', async () => {
+  const trace = (step) => `java.lang.AssertionError: [ОШИБКА]: boom\n\tat ru.P.m(P.java:1)\n\tat ✽.${step}(file:src/a.feature:7)`;
+  mockJenkins({
+    [`${FOLDER}/api/json`]: { json: { jobs: [{ name: 'a', displayName: 'A' }, { name: 'b', displayName: 'B' }] } },
+    [`${FOLDER}/job/a/lastBuild/api/json`]: { json: { number: 1, result: 'FAILURE' } },
+    [`${FOLDER}/job/a/1/consoleText`]: { text: trace("'Шаг один'") },
+    [`${FOLDER}/job/b/lastBuild/api/json`]: { json: { number: 2, result: 'FAILURE' } },
+    [`${FOLDER}/job/b/2/consoleText`]: { text: trace("'Шаг два'") },
+  });
+  const text = await tool.handler({});
+  assert.match(text, /Ошибка: java\.lang\.AssertionError: \[ОШИБКА\]: boom\nШаг \(A#1\): 'Шаг один' \(a\.feature:7\)\nШаг \(B#2\): 'Шаг два' \(a\.feature:7\)\nКоличество тестов: 2/);
 });
