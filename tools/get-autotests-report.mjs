@@ -6,7 +6,7 @@ import { cpus } from 'node:os';
 import { jenkinsGet, jenkinsGetText, jenkinsGetBuffer, jenkinsUrl, folderToPath } from '../jenkins-client.mjs';
 
 // Стенд -> папка Jenkins (как в selectStand() Java-реализации)
-const STAND_FOLDERS = {
+export const STAND_FOLDERS = {
   Servicing: '223/223-2 Servicing Tests',
   Stable: '223/223-3 Stable Tests',
   Trunk: '223/223-1 Trunk Tests',
