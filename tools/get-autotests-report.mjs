@@ -3,7 +3,7 @@
 // собирает статистику и группирует упавшие тесты по причине падения из лога (стек-трейс шага Cucumber).
 
 import { cpus } from 'node:os';
-import { jenkinsGet, jenkinsGetText, jenkinsUrl, folderToPath } from '../jenkins-client.mjs';
+import { jenkinsGet, jenkinsGetText, jenkinsGetBuffer, jenkinsUrl, folderToPath } from '../jenkins-client.mjs';
 
 // Стенд -> папка Jenkins (как в selectStand() Java-реализации)
 const STAND_FOLDERS = {
@@ -14,6 +14,16 @@ const STAND_FOLDERS = {
 };
 
 const NO_ERROR_TEXT = 'Ошибка не найдена';
+
+// Скриншоты упавших тестов лежат в артефактах билда (вложения Cucumber-отчёта): embedded0.png, embedded1.png…
+// Последний по номеру — полный скриншот на момент падения. У успешных тестов их, как правило, нет.
+const SCREENSHOT_NAME = /^embedded(\d+)\.png$/;
+// По умолчанию (maxScreenshots не задан) прикладываем по одному скриншоту на КАЖДУЮ группу ошибок:
+// одна общая ошибка -> 1 скриншот, N разных ошибок -> N скриншотов. Ограничить можно через maxScreenshots.
+const MAX_SCREENSHOT_BYTES = 3 * 1024 * 1024; // больше одного файла не тянем
+// Защита от переполнения контекста: ограничиваем не число скриншотов, а суммарный размер base64.
+// Группы сверх бюджета остаются в отчёте со ссылкой и явной пометкой, почему картинка не приложена.
+const TOTAL_SCREENSHOT_BASE64_BYTES = 8 * 1024 * 1024;
 
 // LogErrorExtractor
 const ERROR_PATTERNS = [
@@ -98,8 +108,8 @@ export function extractFailure(logs) {
 /** Первая строка лога, содержащая паттерн ошибки и не содержащая исключений; иначе null. */
 export function extractFirstError(logs) {
   const line = logs
-    .split('\n')
-    .find((l) => ERROR_PATTERNS.some((p) => l.includes(p)) && !EXCLUSION_PATTERNS.some((p) => l.includes(p)));
+      .split('\n')
+      .find((l) => ERROR_PATTERNS.some((p) => l.includes(p)) && !EXCLUSION_PATTERNS.some((p) => l.includes(p)));
   return line ?? null;
 }
 
@@ -110,12 +120,22 @@ export function processError(error) {
   return known ? known[1] : error;
 }
 
+/** Путь последнего скриншота билда (embeddedN.png с наибольшим N, относительно artifact/) или null. */
+export function pickScreenshot(artifacts = []) {
+  let best = null;
+  for (const a of artifacts) {
+    const m = SCREENSHOT_NAME.exec(a.fileName ?? '');
+    if (m && (best === null || Number(m[1]) > best.n)) best = { n: Number(m[1]), path: a.relativePath ?? a.fileName };
+  }
+  return best?.path ?? null;
+}
+
 // JobProcessor.call(): статус последнего билда + ошибка из лога для всех, кроме SUCCESS.
 // Любая ошибка обработки одной джобы не валит отчёт: джоба получает статус ERROR.
 async function processJob({ name, displayName }, folderPath) {
   const jobPath = `${folderPath}/job/${encodeURIComponent(name)}`;
   try {
-    const lastBuild = await jenkinsGet(`${jobPath}/lastBuild/api/json`, { tree: 'number,result' });
+    const lastBuild = await jenkinsGet(`${jobPath}/lastBuild/api/json`, { tree: 'number,result,artifacts[fileName,relativePath]' });
     if (lastBuild == null) return { name, displayName, status: 'UNKNOWN', buildNumber: 0, error: null };
 
     // asInt()/asText("UNKNOWN") в Java: отсутствующее/null значение -> 0 / "UNKNOWN"
@@ -132,7 +152,8 @@ async function processJob({ name, displayName }, folderPath) {
       heuristic = failure === null;
       error = processError(failure ? failure.message : extractFirstError(logs));
     }
-    return { name, displayName, status, buildNumber, error, failure, heuristic };
+    const screenshot = status === 'SUCCESS' ? null : pickScreenshot(lastBuild.artifacts);
+    return { name, displayName, status, buildNumber, error, failure, heuristic, screenshot };
   } catch (e) {
     return { name, displayName, status: 'ERROR', buildNumber: 0, error: null, problem: e.message };
   }
@@ -157,8 +178,8 @@ const pad = (n) => String(n).padStart(2, '0');
 const formatDate = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`;
 
 const HEURISTIC_NOTE =
-  '⚠ Стек-трейс теста в логе не найден: текст ошибки подобран по эвристике (первая подходящая строка лога) ' +
-  'и может не быть причиной падения. Для точного вывода нужен сам лог билда.';
+    '⚠ Стек-трейс теста в логе не найден: текст ошибки подобран по эвристике (первая подходящая строка лога) ' +
+    'и может не быть причиной падения. Для точного вывода нужен сам лог билда.';
 
 // Шаг сценария и место в коде, на которых упал тест (из стек-трейса)
 function failureLines(jobs) {
@@ -180,11 +201,17 @@ function renderReport({ stand, results, folderPath }) {
   const addToGroup = (r) => {
     const key = r.error ?? NO_ERROR_TEXT;
     if (!groups.has(key)) groups.set(key, []);
+    const buildPath = `${folderPath}/job/${encodeURIComponent(r.name)}/${r.buildNumber}`;
+    const screenshotPath = r.screenshot
+        ? `${buildPath}/artifact/${r.screenshot.split('/').map(encodeURIComponent).join('/')}`
+        : null;
     groups.get(key).push({
       title: `${r.displayName}#${r.buildNumber}`,
       failure: r.failure,
       heuristic: r.heuristic,
-      url: jenkinsUrl(`${folderPath}/job/${encodeURIComponent(r.name)}/${r.buildNumber}/`),
+      url: jenkinsUrl(`${buildPath}/`),
+      screenshotPath,
+      screenshotUrl: screenshotPath && jenkinsUrl(screenshotPath),
     });
   };
 
@@ -219,6 +246,7 @@ function renderReport({ stand, results, folderPath }) {
     '-------------------------------------------------------------------',
   ];
 
+  const shots = []; // по одному скриншоту на группу ошибок: их увидит модель
   for (const [error, jobs] of groups) {
     if (jobs.length !== 1) {
       // группа из нескольких тестов: имена без ссылок + ссылка на последний тест
@@ -227,6 +255,10 @@ function renderReport({ stand, results, folderPath }) {
       lines.push(jobs[0].title, jobs[0].url);
     }
     lines.push('❌', `Ошибка: ${error}`, ...failureLines(jobs));
+    // скриншот последнего теста группы, у которого он есть (в отчёте только ссылка)
+    const shot = jobs.findLast((j) => j.screenshotUrl);
+    lines.push(shot ? `Скриншот${jobs.length > 1 ? ` (${shot.title})` : ''}: ${shot.screenshotUrl}` : 'Скриншот: нет');
+    if (shot) shots.push({ error, title: shot.title, url: shot.screenshotUrl, path: shot.screenshotPath, size: jobs.length });
     if (jobs.some((j) => j.heuristic)) lines.push(HEURISTIC_NOTE);
     lines.push(`Количество тестов: ${jobs.length}`, '');
   }
@@ -235,24 +267,43 @@ function renderReport({ stand, results, folderPath }) {
   const problems = results.filter((r) => r.problem);
   if (problems.length) {
     lines.push(
-      `=== ВНИМАНИЕ: данные неполные, не удалось обработать джоб: ${problems.length} (учтены как «Других статусов») ===`,
-      ...problems.map((r) => `${r.displayName} (${r.name}): ${r.problem}`),
-      '',
+        `=== ВНИМАНИЕ: данные неполные, не удалось обработать джоб: ${problems.length} (учтены как «Других статусов») ===`,
+        ...problems.map((r) => `${r.displayName} (${r.name}): ${r.problem}`),
+        '',
     );
   }
-  return lines.join('\n');
+  // самые многочисленные группы первыми: если картинок приложим меньше, чем групп, важнее они
+  return { text: lines.join('\n'), shots: shots.sort((a, b) => b.size - a.size) };
 }
+
+// Скачивает скриншот для модели. Сбой (403, таймаут, слишком большой файл) не валит отчёт: он попадёт в примечание.
+async function loadScreenshot(shot) {
+  try {
+    const bytes = await jenkinsGetBuffer(shot.path);
+    if (bytes.length > MAX_SCREENSHOT_BYTES) throw new Error(`файл больше ${MAX_SCREENSHOT_BYTES / 1024 / 1024} МБ`);
+    return { shot, data: bytes.toString('base64') };
+  } catch (e) {
+    return { shot, problem: e.message };
+  }
+}
+
+const truncate = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
 export default {
   name: 'jenkins_get_autotests_report',
   description:
-    'Формирует отчёт по результатам прогона автотестов 223 на выбранном стенде Jenkins: ' +
-    'статистика (всего/успешных/упавших/других статусов) и группировка упавших тестов по причине падения ' +
-    'из лога последнего билда каждой джобы, в формате шаблона «Разбор и анализ автотестов». ' +
-    'Причина — исключение из стек-трейса упавшего шага Cucumber, плюс «Шаг» сценария и «Место» в коде. ' +
-    'Если стек-трейса в логе нет, причина подбирается по строке лога и помечается ⚠ как неточная. ' +
-    'Выводы о причинах падения делай только по тексту отчёта (Ошибка/Шаг/Место), не по догадкам об окружении. ' +
-    'Вызывай, когда нужен разбор прогона автотестов целиком. Для простого списка упавших джоб используй jenkins_get_failed_jobs.',
+      'Формирует отчёт по результатам прогона автотестов 223 на выбранном стенде Jenkins: ' +
+      'статистика (всего/успешных/упавших/других статусов) и группировка упавших тестов по причине падения ' +
+      'из лога последнего билда каждой джобы, в формате шаблона «Разбор и анализ автотестов». ' +
+      'Причина — исключение из стек-трейса упавшего шага Cucumber, плюс «Шаг» сценария и «Место» в коде. ' +
+      'Если стек-трейса в логе нет, причина подбирается по строке лога и помечается ⚠ как неточная. ' +
+      'К ответу приложены скриншоты упавших тестов: по одному на КАЖДУЮ группу ошибок ' +
+      '(одна общая ошибка — один скриншот; N разных ошибок — N скриншотов), самые многочисленные группы первыми. ' +
+      'Ссылка на скриншот есть и в тексте отчёта. Сопоставляй причину из лога со скриншотом: на экране может быть ошибка, ' +
+      'которая и является причиной (например, «не найден элемент» — следствие). ' +
+      'Выводы о причинах делай по тексту отчёта (Ошибка/Шаг/Место) и скриншоту, не по догадкам об окружении; ' +
+      'если скриншота нет или он не загрузился, не придумывай его содержимое. ' +
+      'Вызывай, когда нужен разбор прогона автотестов целиком. Для простого списка упавших джоб используй jenkins_get_failed_jobs.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -262,10 +313,19 @@ export default {
         default: 'Stable',
         description: 'Стенд, по которому строится отчёт. По умолчанию Stable',
       },
+      maxScreenshots: {
+        type: 'integer',
+        maximum: 40,
+        minimum: 0,
+        description:
+            'Ограничение числа скриншотов (по одному на группу ошибок, начиная с самых многочисленных). ' +
+            'Не задано — прикладываются скриншоты ВСЕХ групп ошибок в пределах суммарного размера: ' +
+            '0 — только ссылки, без картинок',
+      },
     },
   },
 
-  async handler({ stand = 'Stable' } = {}) {
+  async handler({ stand = 'Stable', maxScreenshots } = {}) {
     const folder = STAND_FOLDERS[stand];
     if (!folder) throw new Error(`Неизвестное значение: ${stand}`);
     const folderPath = folderToPath(folder);
@@ -279,6 +339,52 @@ export default {
     const results = await mapPool(jobs, poolSize, (job) => processJob(job, folderPath));
 
     // 3. Итоговый отчёт
-    return renderReport({ stand, results, folderPath });
+    const { text, shots } = renderReport({ stand, results, folderPath });
+
+    // 4. Скриншоты для анализа моделью (в тексте отчёта только ссылки)
+    // Ограничение — по суммарному размеру base64, а не по количеству групп:
+    // так при 7 группах уйдут все 7, а при аномально тяжёлых файлах ответ не разорвёт транспорт.
+    const requested = maxScreenshots == null ? NaN : Number(maxScreenshots);
+    const limit = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : shots.length;
+    if (limit === 0 || shots.length === 0) return text;
+
+    const downloaded = await Promise.all(shots.slice(0, limit).map(loadScreenshot));
+    const loaded = [];
+    let totalBase64 = 0;
+    for (const item of downloaded) {
+      if (item.data) {
+        if (totalBase64 + item.data.length > TOTAL_SCREENSHOT_BASE64_BYTES) {
+          loaded.push({
+            shot: item.shot,
+            problem: `пропущен: суммарный размер скриншотов превысил ${TOTAL_SCREENSHOT_BASE64_BYTES / 1024 / 1024} МБ`,
+          });
+          continue;
+        }
+        totalBase64 += item.data.length;
+      }
+      loaded.push(item);
+    }
+    const failed = loaded.filter((l) => l.problem);
+    const note = failed.length
+        ? `\n=== Скриншоты, которые не удалось загрузить: ${failed.length} (ссылки выше) ===\n` +
+        failed.map((l) => `${l.shot.title}: ${l.problem}`).join('\n') + '\n'
+        : '';
+    const images = loaded.filter((l) => l.data);
+    if (images.length === 0) return text + note;
+
+    return {
+      content: [
+        { type: 'text', text: text + note },
+        ...images.flatMap(({ shot, data }) => [
+          {
+            type: 'text',
+            text:
+                `Скриншот упавшего теста ${shot.title} (группа ошибки: «${truncate(shot.error, 100)}»). ` +
+                'Сравни с логом: ошибка на экране может быть причиной, а ошибка поиска элемента — следствием.',
+          },
+          { type: 'image', data, mimeType: 'image/png' },
+        ]),
+      ],
+    };
   },
 };

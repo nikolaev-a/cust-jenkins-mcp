@@ -26,11 +26,11 @@ export const defaultFolder = () => process.env.JENKINS_DEFAULT_FOLDER || '';
 
 // "223/223-3 Stable Tests" -> "/job/223/job/223-3%20Stable%20Tests"
 export const folderToPath = (folder) =>
-  folder
-    .split('/')
-    .filter(Boolean)
-    .map((part) => `/job/${encodeURIComponent(part)}`)
-    .join('');
+    folder
+        .split('/')
+        .filter(Boolean)
+        .map((part) => `/job/${encodeURIComponent(part)}`)
+        .join('');
 
 // Общий GET: авторизация, таймаут и проверка статуса в одном месте.
 async function jenkinsRequest(path, params) {
@@ -54,6 +54,11 @@ export async function jenkinsGet(path, params = {}) {
 // GET к Jenkins, возвращает тело как текст (напр. '/job/x/12/consoleText').
 export async function jenkinsGetText(path, params = {}) {
   return (await jenkinsRequest(path, params)).text();
+}
+
+// GET к Jenkins, возвращает тело как Buffer (бинарные артефакты: скриншоты, архивы, файлы).
+export async function jenkinsGetBuffer(path, params = {}) {
+  return Buffer.from(await (await jenkinsRequest(path, params)).arrayBuffer());
 }
 
 // Полный URL страницы Jenkins по пути: '/job/x/12/' -> 'http://jenkins.../job/x/12/'

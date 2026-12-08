@@ -65,6 +65,22 @@ async function handle({ id, method, params }) {
       if (!tool) return fail(id, -32602, `Unknown tool: ${params?.name}`);
       try {
         const result = await tool.handler(params.arguments ?? {});
+        // tool вернул готовый MCP-content ({ content: [...] }) — отдаём как есть.
+        // Важно для type: 'image': JSON.stringify превратил бы base64 в текст,
+        // и картинка попала бы в контекст модели как мегабайты символов.
+        if (result && typeof result === 'object' && Array.isArray(result.content)) {
+          const content = result.content
+              .map((c) =>
+                  c?.type === 'text' && typeof c.text === 'string'
+                      ? { type: 'text', text: c.text }
+                      : c?.type === 'image' && typeof c.data === 'string'
+                          ? { type: 'image', data: c.data, mimeType: c.mimeType || 'image/png' }
+                          : null,
+              )
+              .filter(Boolean);
+          if (content.length === 0) return reply(id, { content: [{ type: 'text', text: '' }] });
+          return reply(id, result.isError ? { isError: true, content } : { content });
+        }
         const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
         return reply(id, { content: [{ type: 'text', text }] });
       } catch (e) {

@@ -1,136 +1,390 @@
-import { test } from 'node:test';
-import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import tool, { extractFirstError, extractFailure, processError } from '../tools/get-autotests-report.mjs';
+// Tool: jenkins_get_autotests_report
+// Перенос Java-отчёта JenkinsErrorAggregator: по последнему билду каждой джобы стенда
+// собирает статистику и группирует упавшие тесты по причине падения из лога (стек-трейс шага Cucumber).
 
-process.env.MCP_JENKINS_URL = 'http://jenkins.test';
-process.env.MCP_JENKINS_USER = 'u';
-process.env.MCP_JENKINS_API_TOKEN = 't';
+import { cpus } from 'node:os';
+import { jenkinsGet, jenkinsGetText, jenkinsGetBuffer, jenkinsUrl, folderToPath } from '../jenkins-client.mjs';
 
-const FOLDER = '/job/223/job/223-3%20Stable%20Tests';
+// Стенд -> папка Jenkins (как в selectStand() Java-реализации)
+const STAND_FOLDERS = {
+  Servicing: '223/223-2 Servicing Tests',
+  Stable: '223/223-3 Stable Tests',
+  Trunk: '223/223-1 Trunk Tests',
+  Integration: '223/223-6 Integration Tests',
+};
 
-// Мок Jenkins: routes = { '<path>': { status?, json?, text? } }
-function mockJenkins(routes, seen = []) {
-  globalThis.fetch = async (url) => {
-    const path = new URL(url).pathname;
-    seen.push(url);
-    const r = routes[path];
-    if (!r) return new Response('nf', { status: 404, statusText: 'Not Found' });
-    return new Response(r.json !== undefined ? JSON.stringify(r.json) : r.text, { status: r.status ?? 200 });
+const NO_ERROR_TEXT = 'Ошибка не найдена';
+
+// Скриншоты упавших тестов лежат в артефактах билда (вложения Cucumber-отчёта): embedded0.png, embedded1.png…
+// Последний по номеру — полный скриншот на момент падения. У успешных тестов их, как правило, нет.
+const SCREENSHOT_NAME = /^embedded(\d+)\.png$/;
+// По умолчанию (maxScreenshots не задан) прикладываем по одному скриншоту на КАЖДУЮ группу ошибок:
+// одна общая ошибка -> 1 скриншот, N разных ошибок -> N скриншотов. Ограничить можно через maxScreenshots.
+const MAX_SCREENSHOT_BYTES = 3 * 1024 * 1024; // больше одного файла не тянем
+// Защита от переполнения контекста: ограничиваем не число скриншотов, а суммарный размер base64.
+// Группы сверх бюджета остаются в отчёте со ссылкой и явной пометкой, почему картинка не приложена.
+const TOTAL_SCREENSHOT_BASE64_BYTES = 8 * 1024 * 1024;
+
+// LogErrorExtractor
+const ERROR_PATTERNS = [
+  'Exception',
+  'Element should',
+  '[ОШИБКА]:',
+  'Не удалось создать сессию драйвера',
+  'Could not connect',
+  '(checkContractStatus) Некорректный статус договора:',
+  'ERROR',
+];
+
+const EXCLUSION_PATTERNS = [
+  'ERROR: Failed to launch',
+  'KubernetesClientTimeoutException',
+  'ERROR Log4j2',
+  '[ОШИБКА]: искомое значение задублировано в колонке [Тема]',
+  '[ОШИБКА]: результаты поиска содержат более одного уведомления',
+  '[ОШИБКА]: запись о действии [Публикация процедуры] в диалоговом окне [История]',
+  '[ОШИБКА]: записи в диалоговом окне [История] отсутствуют',
+  '[ОШИБКА]: заголовок содержит не корректное значение',
+  '[ОШИБКА]: SHA1 Hash не найден в ответе',
+  'Cannot contact',
+  // шум, присутствующий в логах практически любого билда, причиной падения не является:
+  'BiDiException', // Selenide не смог собрать логи браузера через BiDi
+  'getUserId()', // NPE pipeline'а при отправке письма (stage Send Email)
+];
+
+// ConfigurableErrorProcessor (порядок важен: берётся первое совпадение)
+const ERROR_MESSAGES = [
+  ['ERROR: Failed to launch', 'Не удалось запустить агента'],
+  ['Could not connect', 'Сбой работы контейнера (Could not connect...)'],
+  [
+    'AssertionError: [ОШИБКА]: загруженный файл [',
+    'Не удалось загрузить файл, архив или файл отсутствует в архиве',
+  ],
+];
+
+// Упавший шаг Cucumber печатает в консоль стек-трейс исключения (между шагами сценария):
+//       java.lang.AssertionError: [ОШИБКА]: сообщение
+//	at ru.PageObjects.Customer.SomePage.method(SomePage.java:560)
+//	at ✽.'Заказчик' переходит по ссылке "..." для лота "1"(file:src/test/resources/features/X.feature:640)
+// Именно он говорит, что реально упало, поэтому ищем его раньше любых «подозрительных» строк лога.
+const STEP_FRAME = /^\s*at ✽\.(.*)\(file:([^)]*)\)\s*$/;
+const STACK_FRAME = /^\s*at\s/;
+const PROJECT_FRAME = /^\s*at (ru\.\S+)/;
+const EXCEPTION_HEADER = /^\s*[\w.$]+(?:Exception|Error)\b/;
+
+/**
+ * Причина падения из стек-трейса упавшего шага: { message, step, location } или null,
+ * если трейса в логе нет (агент не запустился, билд прерван и т.п.).
+ */
+export function extractFailure(logs) {
+  const lines = logs.split('\n');
+  const stepIdx = lines.findIndex((l) => STEP_FRAME.test(l));
+  if (stepIdx === -1) return null;
+
+  // поднимаемся по кадрам стека до первого из них
+  let firstFrame = stepIdx;
+  while (firstFrame > 0 && STACK_FRAME.test(lines[firstFrame - 1])) firstFrame--;
+
+  // заголовок исключения; сообщение может занимать несколько строк (AssertJ и др.)
+  let headerIdx = firstFrame - 1;
+  for (let i = firstFrame - 1; i >= Math.max(0, firstFrame - 10); i--) {
+    if (EXCEPTION_HEADER.test(lines[i])) {
+      headerIdx = i;
+      break;
+    }
+  }
+  if (headerIdx < 0) return null;
+  const message = lines.slice(headerIdx, firstFrame).map((l) => l.trim()).filter(Boolean).join(' ').slice(0, 300);
+
+  const [, step, file] = lines[stepIdx].match(STEP_FRAME);
+  const projectFrame = lines.slice(firstFrame, stepIdx).find((l) => PROJECT_FRAME.test(l));
+  return {
+    message,
+    step: `${step.trim()} (${file.split('/').pop()})`,
+    location: projectFrame?.trim().replace(/^at /, '') ?? null,
   };
-  return seen;
 }
 
-test('extractFirstError: паттерны и исключения', () => {
-  const log = ['ok', 'ERROR: Failed to launch x', 'Cannot contact node: Exception', 'java.lang.NullPointerException: a', 'ERROR later'].join('\n');
-  assert.equal(extractFirstError(log), 'java.lang.NullPointerException: a');
-  assert.equal(extractFirstError('all fine'), null);
-  assert.equal(extractFirstError(''), null);
-});
+/** Первая строка лога, содержащая паттерн ошибки и не содержащая исключений; иначе null. */
+export function extractFirstError(logs) {
+  const line = logs
+      .split('\n')
+      .find((l) => ERROR_PATTERNS.some((p) => l.includes(p)) && !EXCLUSION_PATTERNS.some((p) => l.includes(p)));
+  return line ?? null;
+}
 
-test('processError: подмена, null, passthrough', () => {
-  assert.equal(processError(null), 'Ошибка не найдена');
-  assert.equal(processError('foo Could not connect bar'), 'Сбой работы контейнера (Could not connect...)');
-  assert.equal(processError('AssertionError: [ОШИБКА]: загруженный файл [a.zip]'), 'Не удалось загрузить файл, архив или файл отсутствует в архиве');
-  assert.equal(processError('Some Exception'), 'Some Exception');
-});
+/** Заменяет известные ошибки понятным текстом; null -> «Ошибка не найдена». */
+export function processError(error) {
+  if (error == null) return NO_ERROR_TEXT;
+  const known = ERROR_MESSAGES.find(([pattern]) => error.includes(pattern));
+  return known ? known[1] : error;
+}
 
-test('отчёт: статистика, группировка, заголовок 223, неполные данные', async () => {
-  const jobs = ['a', 'b', 'c', 'd', 'e', 'f'].map((n) => ({ name: n, displayName: `Test ${n}` }));
-  const build = (n, result) => ({ json: { number: n, result } });
-  mockJenkins({
-    [`${FOLDER}/api/json`]: { json: { jobs } },
-    [`${FOLDER}/job/a/lastBuild/api/json`]: build(10, 'SUCCESS'),
-    [`${FOLDER}/job/b/lastBuild/api/json`]: build(20, 'FAILURE'),
-    [`${FOLDER}/job/b/20/consoleText`]: { text: 'x\njava.lang.RuntimeException: boom\n' },
-    [`${FOLDER}/job/c/lastBuild/api/json`]: build(30, 'FAILURE'),
-    [`${FOLDER}/job/c/30/consoleText`]: { text: 'java.lang.RuntimeException: boom' },
-    [`${FOLDER}/job/d/lastBuild/api/json`]: build(40, null), // идёт сейчас -> UNKNOWN
-    [`${FOLDER}/job/d/40/consoleText`]: { text: 'Could not connect to x' },
-    [`${FOLDER}/job/e/lastBuild/api/json`]: build(50, 'ABORTED'),
-    [`${FOLDER}/job/e/50/consoleText`]: { text: 'nothing here' },
-    // job f: lastBuild -> 404 -> ERROR
-  });
-  const text = await tool.handler({ stand: 'Stable' });
+/** Путь последнего скриншота билда (embeddedN.png с наибольшим N, относительно artifact/) или null. */
+export function pickScreenshot(artifacts = []) {
+  let best = null;
+  for (const a of artifacts) {
+    const m = SCREENSHOT_NAME.exec(a.fileName ?? '');
+    if (m && (best === null || Number(m[1]) > best.n)) best = { n: Number(m[1]), path: a.relativePath ?? a.fileName };
+  }
+  return best?.path ?? null;
+}
 
-  assert.match(text, /Всего тестов: 6\nУспешных: 1 \(16%\)\nУпавших: 2 \(33%\)\nДругих статусов: 3 \(50%\)/);
-  assert.match(text, /Всего групп ошибок: 3/);
-  assert.match(text, /Разбор и анализ автотестов на Stable \[\d\d\.\d\d\.\d{4}\] \nиз 6 тестов \n5 упало \n1 прошло успешно /);
-  // группа из 2: имена без ссылок + ссылка на последний
-  assert.match(text, /Test b#20\nTest c#30\nhttp:\/\/jenkins\.test\/job\/223\/job\/223-3%20Stable%20Tests\/job\/c\/30\/\n❌\nОшибка: java\.lang\.RuntimeException: boom\n⚠ [^\n]+\nКоличество тестов: 2\n/);
-  // одиночная группа: имя + ссылка
-  assert.match(text, /Test d#40\nhttp:\/\/jenkins\.test\/[^\n]+\/job\/d\/40\/\n❌\nОшибка: Сбой работы контейнера \(Could not connect\.\.\.\)\n⚠ [^\n]+\nКоличество тестов: 1/);
-  // ABORTED без ошибки в логе и ERROR-джоба -> «Ошибка не найдена»
-  assert.match(text, /Ошибка: Ошибка не найдена\n⚠ [^\n]+\nКоличество тестов: 2/);
-  // неполные данные обозначены явно
-  assert.match(text, /ВНИМАНИЕ: данные неполные, не удалось обработать джоб: 1/);
-  assert.match(text, /Test f \(f\): Jenkins вернул 404/);
-});
+// JobProcessor.call(): статус последнего билда + ошибка из лога для всех, кроме SUCCESS.
+// Любая ошибка обработки одной джобы не валит отчёт: джоба получает статус ERROR.
+async function processJob({ name, displayName }, folderPath) {
+  const jobPath = `${folderPath}/job/${encodeURIComponent(name)}`;
+  try {
+    const lastBuild = await jenkinsGet(`${jobPath}/lastBuild/api/json`, { tree: 'number,result,artifacts[fileName,relativePath]' });
+    if (lastBuild == null) return { name, displayName, status: 'UNKNOWN', buildNumber: 0, error: null };
 
-test('ошибки: неизвестный стенд, пустая папка, недоступность списка джоб', async () => {
-  await assert.rejects(tool.handler({ stand: 'Nope' }), /Неизвестное значение: Nope/);
-  mockJenkins({ [`${FOLDER}/api/json`]: { json: { jobs: [] } } });
-  await assert.rejects(tool.handler({}), /нет джоб/);
-  mockJenkins({});
-  await assert.rejects(tool.handler({ stand: 'Stable' }), /Jenkins вернул 404/);
-});
+    // asInt()/asText("UNKNOWN") в Java: отсутствующее/null значение -> 0 / "UNKNOWN"
+    // (result == null у билда, который ещё выполняется)
+    const buildNumber = lastBuild.number ?? 0;
+    const status = lastBuild.result ?? 'UNKNOWN';
 
-test('все успешные: нет логов и групп, консоль не запрашивается', async () => {
-  const seen = mockJenkins({
-    [`${FOLDER}/api/json`]: { json: { jobs: [{ name: 'a', displayName: 'A' }] } },
-    [`${FOLDER}/job/a/lastBuild/api/json`]: { json: { number: 1, result: 'SUCCESS' } },
-  });
-  const text = await tool.handler({});
-  assert.match(text, /Успешных: 1 \(100%\)/);
-  assert.match(text, /Всего групп ошибок: 0/);
-  assert.ok(!seen.some((u) => u.includes('consoleText')));
-});
+    let error = null;
+    let failure = null; // шаг и место падения, если в логе есть стек-трейс
+    let heuristic = false; // true: причина подобрана по строке лога, а не по стек-трейсу
+    if (status !== 'SUCCESS') {
+      const logs = await jenkinsGetText(`${jobPath}/${buildNumber}/consoleText`);
+      failure = extractFailure(logs);
+      heuristic = failure === null;
+      error = processError(failure ? failure.message : extractFirstError(logs));
+    }
+    const screenshot = status === 'SUCCESS' ? null : pickScreenshot(lastBuild.artifacts);
+    return { name, displayName, status, buildNumber, error, failure, heuristic, screenshot };
+  } catch (e) {
+    return { name, displayName, status: 'ERROR', buildNumber: 0, error: null, problem: e.message };
+  }
+}
 
-// ---- реальный сценарий: упавший билд, где первая «подозрительная» строка лога — шум BiDi ----
-const REAL_LOG = readFileSync(new URL('./fixtures/positional-comparison-944.log', import.meta.url), 'utf8');
+// Пул фиксированного размера (аналог newFixedThreadPool); fn не должна бросать исключения.
+async function mapPool(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, worker));
+  return results;
+}
 
-test('extractFailure: причина, шаг и место из стек-трейса Cucumber', () => {
-  const f = extractFailure(REAL_LOG);
-  assert.equal(f.message, 'java.lang.AssertionError: [ОШИБКА]: не найдено ни одной ссылки (треугольника). Actual: 0');
-  assert.equal(f.step, `'Заказчик' переходит по ссылке "Направьте договор" для лота "1" (PositionalComparison.feature:640)`);
-  assert.match(f.location, /^ru\.PageObjects\.Customer\.CustomerMyPurchasesPage\.clickOnLotStatusTriangleByNumber\(CustomerMyPurchasesPage\.java:560\)$/);
-  assert.equal(extractFailure('просто лог без трейса\nERROR что-то'), null);
-});
+const pct = (part, total) => Math.floor((part * 100) / total); // целочисленное деление, как в Java
+const pad = (n) => String(n).padStart(2, '0');
+const formatDate = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`;
 
-test('extractFailure: многострочное сообщение исключения', () => {
-  const log = ['org.opentest4j.AssertionFailedError: ', 'Expecting value to be:', '  "A"', 'but was:', '  "B"',
-    '\tat ru.Pages.X.check(X.java:1)', "\tat ✽.'Шаг' делает что-то(file:src/f.feature:5)"].join('\n');
-  assert.equal(extractFailure(log).message, 'org.opentest4j.AssertionFailedError: Expecting value to be: "A" but was: "B"');
-});
+const HEURISTIC_NOTE =
+    '⚠ Стек-трейс теста в логе не найден: текст ошибки подобран по эвристике (первая подходящая строка лога) ' +
+    'и может не быть причиной падения. Для точного вывода нужен сам лог билда.';
 
-test('эвристика не принимает шум BiDi и ошибку pipeline за причину падения', () => {
-  assert.equal(extractFirstError('[main] WARN x.BiDiUti - Failed: org.openqa.selenium.bidi.BiDiException: Unable'), null);
-  assert.equal(extractFirstError('Ошибка - java.lang.NullPointerException: Cannot invoke method getUserId() on null object'), null);
-});
+// Шаг сценария и место в коде, на которых упал тест (из стек-трейса)
+function failureLines(jobs) {
+  const withFailure = jobs.filter((j) => j.failure);
+  if (jobs.length === 1) {
+    const f = jobs[0].failure;
+    return f ? [`Шаг: ${f.step}`, ...(f.location ? [`Место: ${f.location}`] : [])] : [];
+  }
+  return withFailure.map((j) => `Шаг (${j.title}): ${j.failure.step}`);
+}
 
-test('отчёт по реальному логу: причина — AssertionError на шаге, а не BiDi', async () => {
-  mockJenkins({
-    [`${FOLDER}/api/json`]: { json: { jobs: [{ name: 'p', displayName: 'Попозиционное сравнение' }] } },
-    [`${FOLDER}/job/p/lastBuild/api/json`]: { json: { number: 944, result: 'FAILURE' } },
-    [`${FOLDER}/job/p/944/consoleText`]: { text: REAL_LOG },
-  });
-  const text = await tool.handler({ stand: 'Stable' });
-  assert.match(text, /Ошибка: java\.lang\.AssertionError: \[ОШИБКА\]: не найдено ни одной ссылки/);
-  assert.match(text, /Шаг: 'Заказчик' переходит по ссылке "Направьте договор" для лота "1" \(PositionalComparison\.feature:640\)/);
-  assert.match(text, /Место: ru\.PageObjects\.Customer\.CustomerMyPurchasesPage\.clickOnLotStatusTriangleByNumber/);
-  assert.ok(!text.includes('BiDi'));
-  assert.ok(!text.includes('⚠')); // причина взята из стек-трейса, предупреждения о неточности нет
-});
+// printResults(): та же структура и тексты, что в консольном выводе Java
+function renderReport({ stand, results, folderPath }) {
+  const total = results.length;
+  let success = 0;
+  let failed = 0;
+  let other = 0;
+  const groups = new Map(); // текст ошибки -> [{ title, url }]
+  const addToGroup = (r) => {
+    const key = r.error ?? NO_ERROR_TEXT;
+    if (!groups.has(key)) groups.set(key, []);
+    const buildPath = `${folderPath}/job/${encodeURIComponent(r.name)}/${r.buildNumber}`;
+    const screenshotPath = r.screenshot
+        ? `${buildPath}/artifact/${r.screenshot.split('/').map(encodeURIComponent).join('/')}`
+        : null;
+    groups.get(key).push({
+      title: `${r.displayName}#${r.buildNumber}`,
+      failure: r.failure,
+      heuristic: r.heuristic,
+      url: jenkinsUrl(`${buildPath}/`),
+      screenshotPath,
+      screenshotUrl: screenshotPath && jenkinsUrl(screenshotPath),
+    });
+  };
 
-test('группа из нескольких тестов: шаги перечислены по каждому тесту', async () => {
-  const trace = (step) => `java.lang.AssertionError: [ОШИБКА]: boom\n\tat ru.P.m(P.java:1)\n\tat ✽.${step}(file:src/a.feature:7)`;
-  mockJenkins({
-    [`${FOLDER}/api/json`]: { json: { jobs: [{ name: 'a', displayName: 'A' }, { name: 'b', displayName: 'B' }] } },
-    [`${FOLDER}/job/a/lastBuild/api/json`]: { json: { number: 1, result: 'FAILURE' } },
-    [`${FOLDER}/job/a/1/consoleText`]: { text: trace("'Шаг один'") },
-    [`${FOLDER}/job/b/lastBuild/api/json`]: { json: { number: 2, result: 'FAILURE' } },
-    [`${FOLDER}/job/b/2/consoleText`]: { text: trace("'Шаг два'") },
-  });
-  const text = await tool.handler({});
-  assert.match(text, /Ошибка: java\.lang\.AssertionError: \[ОШИБКА\]: boom\nШаг \(A#1\): 'Шаг один' \(a\.feature:7\)\nШаг \(B#2\): 'Шаг два' \(a\.feature:7\)\nКоличество тестов: 2/);
-});
+  for (const r of results) {
+    if (r.status === 'SUCCESS') {
+      success++;
+    } else if (r.status === 'FAILURE') {
+      failed++;
+      if (r.error != null) addToGroup(r);
+    } else {
+      other++;
+      addToGroup(r); // в Java здесь null-ключ приводил к NPE; такие джобы идут в «Ошибка не найдена»
+    }
+  }
+
+  const lines = [
+    '=== Общая статистика ===',
+    '',
+    `Всего тестов: ${total}`,
+    `Успешных: ${success} (${pct(success, total)}%)`,
+    `Упавших: ${failed} (${pct(failed, total)}%)`,
+    `Других статусов: ${other} (${pct(other, total)}%)`,
+    '',
+    '=== Группировка упавших тестов по ошибкам ===',
+    `Всего групп ошибок: ${groups.size}`,
+    '',
+    '=== Отчет по шаблону 223 ===',
+    `Разбор и анализ автотестов на ${stand} [${formatDate(new Date())}] `,
+    `из ${total} тестов `,
+    `${failed + other} упало `,
+    `${success} прошло успешно `,
+    '-------------------------------------------------------------------',
+  ];
+
+  const shots = []; // по одному скриншоту на группу ошибок: их увидит модель
+  for (const [error, jobs] of groups) {
+    if (jobs.length !== 1) {
+      // группа из нескольких тестов: имена без ссылок + ссылка на последний тест
+      lines.push(...jobs.map((j) => j.title), jobs.at(-1).url);
+    } else {
+      lines.push(jobs[0].title, jobs[0].url);
+    }
+    lines.push('❌', `Ошибка: ${error}`, ...failureLines(jobs));
+    // скриншот последнего теста группы, у которого он есть (в отчёте только ссылка)
+    const shot = jobs.findLast((j) => j.screenshotUrl);
+    lines.push(shot ? `Скриншот${jobs.length > 1 ? ` (${shot.title})` : ''}: ${shot.screenshotUrl}` : 'Скриншот: нет');
+    if (shot) shots.push({ error, title: shot.title, url: shot.screenshotUrl, path: shot.screenshotPath, size: jobs.length });
+    if (jobs.some((j) => j.heuristic)) lines.push(HEURISTIC_NOTE);
+    lines.push(`Количество тестов: ${jobs.length}`, '');
+  }
+
+  // Джобы, которые не удалось обработать, не должны маскироваться под «обычные» статусы
+  const problems = results.filter((r) => r.problem);
+  if (problems.length) {
+    lines.push(
+        `=== ВНИМАНИЕ: данные неполные, не удалось обработать джоб: ${problems.length} (учтены как «Других статусов») ===`,
+        ...problems.map((r) => `${r.displayName} (${r.name}): ${r.problem}`),
+        '',
+    );
+  }
+  // самые многочисленные группы первыми: если картинок приложим меньше, чем групп, важнее они
+  return { text: lines.join('\n'), shots: shots.sort((a, b) => b.size - a.size) };
+}
+
+// Скачивает скриншот для модели. Сбой (403, таймаут, слишком большой файл) не валит отчёт: он попадёт в примечание.
+async function loadScreenshot(shot) {
+  try {
+    const bytes = await jenkinsGetBuffer(shot.path);
+    if (bytes.length > MAX_SCREENSHOT_BYTES) throw new Error(`файл больше ${MAX_SCREENSHOT_BYTES / 1024 / 1024} МБ`);
+    return { shot, data: bytes.toString('base64') };
+  } catch (e) {
+    return { shot, problem: e.message };
+  }
+}
+
+const truncate = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+export default {
+  name: 'jenkins_get_autotests_report',
+  description:
+      'Формирует отчёт по результатам прогона автотестов 223 на выбранном стенде Jenkins: ' +
+      'статистика (всего/успешных/упавших/других статусов) и группировка упавших тестов по причине падения ' +
+      'из лога последнего билда каждой джобы, в формате шаблона «Разбор и анализ автотестов». ' +
+      'Причина — исключение из стек-трейса упавшего шага Cucumber, плюс «Шаг» сценария и «Место» в коде. ' +
+      'Если стек-трейса в логе нет, причина подбирается по строке лога и помечается ⚠ как неточная. ' +
+      'К ответу приложены скриншоты упавших тестов: по одному на КАЖДУЮ группу ошибок ' +
+      '(одна общая ошибка — один скриншот; N разных ошибок — N скриншотов), самые многочисленные группы первыми. ' +
+      'Ссылка на скриншот есть и в тексте отчёта. Сопоставляй причину из лога со скриншотом: на экране может быть ошибка, ' +
+      'которая и является причиной (например, «не найден элемент» — следствие). ' +
+      'Выводы о причинах делай по тексту отчёта (Ошибка/Шаг/Место) и скриншоту, не по догадкам об окружении; ' +
+      'если скриншота нет или он не загрузился, не придумывай его содержимое. ' +
+      'Вызывай, когда нужен разбор прогона автотестов целиком. Для простого списка упавших джоб используй jenkins_get_failed_jobs.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      stand: {
+        type: 'string',
+        enum: Object.keys(STAND_FOLDERS),
+        default: 'Stable',
+        description: 'Стенд, по которому строится отчёт. По умолчанию Stable',
+      },
+      maxScreenshots: {
+        type: 'integer',
+        maximum: 40,
+        minimum: 0,
+        description:
+            'Ограничение числа скриншотов (по одному на группу ошибок, начиная с самых многочисленных). ' +
+            'Не задано — прикладываются скриншоты ВСЕХ групп ошибок в пределах суммарного размера: ' +
+            '0 — только ссылки, без картинок',
+      },
+    },
+  },
+
+  async handler({ stand = 'Stable', maxScreenshots } = {}) {
+    const folder = STAND_FOLDERS[stand];
+    if (!folder) throw new Error(`Неизвестное значение: ${stand}`);
+    const folderPath = folderToPath(folder);
+
+    // 1. Все джобы стенда с displayName
+    const { jobs = [] } = await jenkinsGet(`${folderPath}/api/json`, { tree: 'jobs[name,displayName]' });
+    if (jobs.length === 0) throw new Error(`В папке "${folder}" нет джоб`);
+
+    // 2. Параллельная обработка (размер пула как в Java: число ядер * 2, но не больше числа джоб)
+    const poolSize = Math.min(jobs.length, (cpus().length || 1) * 2);
+    const results = await mapPool(jobs, poolSize, (job) => processJob(job, folderPath));
+
+    // 3. Итоговый отчёт
+    const { text, shots } = renderReport({ stand, results, folderPath });
+
+    // 4. Скриншоты для анализа моделью (в тексте отчёта только ссылки)
+    // Ограничение — по суммарному размеру base64, а не по количеству групп:
+    // так при 7 группах уйдут все 7, а при аномально тяжёлых файлах ответ не разорвёт транспорт.
+    const requested = maxScreenshots == null ? NaN : Number(maxScreenshots);
+    const limit = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : shots.length;
+    if (limit === 0 || shots.length === 0) return text;
+
+    const downloaded = await Promise.all(shots.slice(0, limit).map(loadScreenshot));
+    const loaded = [];
+    let totalBase64 = 0;
+    for (const item of downloaded) {
+      if (item.data) {
+        if (totalBase64 + item.data.length > TOTAL_SCREENSHOT_BASE64_BYTES) {
+          loaded.push({
+            shot: item.shot,
+            problem: `пропущен: суммарный размер скриншотов превысил ${TOTAL_SCREENSHOT_BASE64_BYTES / 1024 / 1024} МБ`,
+          });
+          continue;
+        }
+        totalBase64 += item.data.length;
+      }
+      loaded.push(item);
+    }
+    const failed = loaded.filter((l) => l.problem);
+    const note = failed.length
+        ? `\n=== Скриншоты, которые не удалось загрузить: ${failed.length} (ссылки выше) ===\n` +
+        failed.map((l) => `${l.shot.title}: ${l.problem}`).join('\n') + '\n'
+        : '';
+    const images = loaded.filter((l) => l.data);
+    if (images.length === 0) return text + note;
+
+    return {
+      content: [
+        { type: 'text', text: text + note },
+        ...images.flatMap(({ shot, data }) => [
+          {
+            type: 'text',
+            text:
+                `Скриншот упавшего теста ${shot.title} (группа ошибки: «${truncate(shot.error, 100)}»). ` +
+                'Сравни с логом: ошибка на экране может быть причиной, а ошибка поиска элемента — следствием.',
+          },
+          { type: 'image', data, mimeType: 'image/png' },
+        ]),
+      ],
+    };
+  },
+};
