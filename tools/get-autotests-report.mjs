@@ -50,6 +50,7 @@ const EXCLUSION_PATTERNS = [
   // шум, присутствующий в логах практически любого билда, причиной падения не является:
   'BiDiException', // Selenide не смог собрать логи браузера через BiDi
   'getUserId()', // NPE pipeline'а при отправке письма (stage Send Email)
+  '[ОШИБКА]: окно браузера не было максимизировано', // служебное сообщение о настройке браузера, не причина падения
 ];
 
 // ConfigurableErrorProcessor (порядок важен: берётся первое совпадение)
@@ -249,8 +250,8 @@ function renderReport({ stand, results, folderPath }) {
   const shots = []; // по одному скриншоту на группу ошибок: их увидит модель
   for (const [error, jobs] of groups) {
     if (jobs.length !== 1) {
-      // группа из нескольких тестов: имена без ссылок + ссылка на последний тест
-      lines.push(...jobs.map((j) => j.title), jobs.at(-1).url);
+      // группа из нескольких тестов: у каждого теста своя ссылка на билд
+      lines.push(...jobs.map((j) => `${j.title} — ${j.url}`));
     } else {
       lines.push(jobs[0].title, jobs[0].url);
     }
