@@ -23,7 +23,7 @@ const SCREENSHOT_NAME = /^embedded(\d+)\.png$/;
 const MAX_SCREENSHOT_BYTES = 3 * 1024 * 1024; // больше одного файла не тянем
 // Защита от переполнения контекста: ограничиваем не число скриншотов, а суммарный размер base64.
 // Группы сверх бюджета остаются в отчёте со ссылкой и явной пометкой, почему картинка не приложена.
-const TOTAL_SCREENSHOT_BASE64_BYTES = 8 * 1024 * 1024;
+const TOTAL_SCREENSHOT_BASE64_BYTES = 24 * 1024 * 1024;
 
 // LogErrorExtractor
 const ERROR_PATTERNS = [
@@ -281,12 +281,14 @@ function renderReport({ stand, results, folderPath }) {
 async function loadScreenshot(shot) {
   try {
     const bytes = await jenkinsGetBuffer(shot.path);
-    if (bytes.length > MAX_SCREENSHOT_BYTES) throw new Error(`файл больше ${MAX_SCREENSHOT_BYTES / 1024 / 1024} МБ`);
+    if (bytes.length > MAX_SCREENSHOT_BYTES) throw new Error(`файл ${toMb(bytes.length)} МБ больше лимита ${toMb(MAX_SCREENSHOT_BYTES)} МБ`);
     return { shot, data: bytes.toString('base64') };
   } catch (e) {
     return { shot, problem: e.message };
   }
 }
+
+const toMb = (bytes) => (bytes / 1024 / 1024).toFixed(2);
 
 const truncate = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
@@ -357,7 +359,9 @@ export default {
         if (totalBase64 + item.data.length > TOTAL_SCREENSHOT_BASE64_BYTES) {
           loaded.push({
             shot: item.shot,
-            problem: `пропущен: суммарный размер скриншотов превысил ${TOTAL_SCREENSHOT_BASE64_BYTES / 1024 / 1024} МБ`,
+            problem:
+                `пропущен: ${toMb(item.data.length)} МБ (base64) не помещается в остаток ` +
+                `${toMb(TOTAL_SCREENSHOT_BASE64_BYTES - totalBase64)} МБ из ${toMb(TOTAL_SCREENSHOT_BASE64_BYTES)} МБ`,
           });
           continue;
         }
